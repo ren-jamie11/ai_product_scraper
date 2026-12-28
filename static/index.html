@@ -1327,6 +1327,9 @@ const ZH = {
     "{listings}是在开始收集买家晒图之前抓取的。可以从 {site} 读取它们的评论和晒图，不用 Rainforest 点数。已有的评论会补上图片，新的评论会加进来。",
   "{listings} no reviews. Fetch them from {site} — no Rainforest credits are used.":
     "{listings}没有评论。可以从 {site} 抓取，不用 Rainforest 点数。",
+  "Fetch more reviews": "抓取更多评论",
+  "{listings} fewer than {cap} reviews and Amazon has more. Fetch more from {site} to reach the Reviews per listing setting — no Rainforest credits are used.":
+    "{listings}的评论少于 {cap} 条，而 Amazon 上还有更多。可以从 {site} 继续抓取，补足“每个商品页的评论数”设置，不用 Rainforest 点数。",
   "Sign in to Amazon": "登录 Amazon",
   "Signed in to {site}. Press {verb}.": "已登录 {site}。请点“{verb}”。",
   "{what} isn't in the results yet. Press <b>Parse again</b> to include it.": "{what}还没有进入结果。点<b>重新分析</b>把它加进去。",
@@ -2679,35 +2682,46 @@ function wireReviews(card, p, panel) {
    Fetch reviews fills them in from the run's own site and costs no credits. */
 let fetchingReviews = false;
 
-/* Two states. Listings with no reviews at all come first. Once those are dealt
-   with, listings whose reviews were never read from Amazon — a run from before
-   customer photos were collected — can be read now: reviews the run already has
-   gain their photos, and the ones it doesn't have are added. */
+/* Three states, in order. Listings with no reviews at all come first. Once those
+   are dealt with, listings whose reviews were never read from Amazon — a run from
+   before customer photos were collected — can be read now: reviews the run already
+   has gain their photos, and the ones it doesn't have are added. Last, listings
+   holding fewer reviews than the Reviews per listing setting while Amazon has more
+   (read one page per rating, or under a lower setting) can be topped up to it. */
 function renderReviewBar(say) {
   const bar = $("r-rvbar");
   const fetched = runState.products.filter(p => !p.deleted && p.fetch_ok);
   const missing = fetched.filter(p => !(p.reviews || []).length);
   const old = fetched.filter(p => !p.scraped);
-  if ((!missing.length && !old.length) || !runState.site) { bar.innerHTML = ""; return; }
-  const photos = !missing.length;
-  const verb = L(photos ? "Fetch reviews & photos" : "Fetch reviews");
+  const short = fetched.filter(p => p.more_reviews);
+  const state = missing.length ? "missing" : old.length ? "unscraped"
+              : short.length && runState.reviewCap ? "short" : null;
+  if (!state || !runState.site) { bar.innerHTML = ""; return; }
+  const photos = state === "unscraped";
+  const verb = L({ missing: "Fetch reviews", unscraped: "Fetch reviews & photos",
+                   short: "Fetch more reviews" }[state]);
   const stopped = ((runState.log || {}).reviews || {}).stopped;
-  const text = say || (photos
-    ? L("{listings} fetched before customer photos were collected. Read their reviews and photos " +
+  const text = say || {
+    unscraped: () => L("{listings} fetched before customer photos were collected. Read their reviews and photos " +
         "from {site} — no Rainforest credits are used. Reviews already here gain their photos; new ones are added.",
-        { listings: plural(old.length, "listing was", "listings were"), site: runState.site })
-    : L("{listings} no reviews. Fetch them from {site} — no Rainforest credits are used.",
-        { listings: plural(missing.length, "listing has", "listings have"), site: runState.site }));
+        { listings: plural(old.length, "listing was", "listings were"), site: runState.site }),
+    missing: () => L("{listings} no reviews. Fetch them from {site} — no Rainforest credits are used.",
+        { listings: plural(missing.length, "listing has", "listings have"), site: runState.site }),
+    short: () => L("{listings} fewer than {cap} reviews and Amazon has more. Fetch more from {site} " +
+        "to reach the Reviews per listing setting — no Rainforest credits are used.",
+        { listings: plural(short.length, "listing has", "listings have"), cap: runState.reviewCap,
+          site: runState.site }),
+  }[state]();
   bar.innerHTML = `
     <div class="note-line${stopped === "signin" ? "" : " info"}">
       <span class="ic">${L(photos ? "Photos" : "Reviews")}</span><span>${esc(text)}</span>
       <span class="acts">
         <button class="btn ghost" id="r-signin">${L("Sign in to Amazon")}</button>
-        <button class="btn${photos ? " ghost" : ""}" id="r-fetchrv">${esc(verb)}</button>
+        <button class="btn${state === "missing" ? "" : " ghost"}" id="r-fetchrv">${esc(verb)}</button>
       </span>
     </div>`;
   $("r-fetchrv").disabled = $("r-signin").disabled = fetchingReviews || signingIn;
-  $("r-fetchrv").onclick = () => startFetchReviews(photos ? "unscraped" : "missing");
+  $("r-fetchrv").onclick = () => startFetchReviews(state);
   $("r-signin").onclick = () => {
     const site = runState.site;
     amazonSignIn(site, t => renderReviewBar(t),
@@ -3317,7 +3331,7 @@ async function renderRun(slug, runId) {
     return;
   }
 
-  const { group, run, log, stats, meta, parses, media, pending } = data;
+  const { group, run, log, stats, meta, parses, media, pending, review_cap } = data;
   const label = (meta || {}).label || "";
   setHeader({
     eyebrow: L("{group} · extraction run", { group: group.name }),
@@ -3344,7 +3358,7 @@ async function renderRun(slug, runId) {
 
   runState = { slug, runId, products: run.products || [], log, stats,
                parses: parses || [], meta: { ...(meta || {}) }, media: media || {},
-               pending: pending || null,
+               pending: pending || null, reviewCap: review_cap || null,
                site: run.amazon_domain || log.amazon_domain || "",
                query: loadFilter(slug, runId).trim(), matched: null };
   $("r-q").value = runState.query;

@@ -213,15 +213,19 @@ def api_fetch_reviews(slug: str, run_id: str):
 
     `{"scope": "missing"}` (the default) is the listings with no reviews at all;
     `{"scope": "unscraped"}` is every listing never read from Amazon — how a run
-    from before customer photos existed gets them."""
+    from before customer photos existed gets them; `{"scope": "short"}` is the
+    listings below the Reviews per listing setting while Amazon has more."""
     scope = (request.get_json(silent=True) or {}).get("scope") or "missing"
     if scope not in extract.SCOPES:
         raise storage.StorageError("That isn't a kind of review fetch this app does.")
     missing = extract.SCOPES[scope](slug, run_id)
     if not missing:
-        raise storage.StorageError(
-            "Every listing in this run already has reviews." if scope == "missing"
-            else "Every listing in this run has already been read from Amazon.")
+        raise storage.StorageError({
+            "missing": "Every listing in this run already has reviews.",
+            "unscraped": "Every listing in this run has already been read from Amazon.",
+            "short": "Every listing already has as many reviews as the setting asks for, "
+                     "or all that Amazon has.",
+        }[scope])
 
     jobs.prune()
     job = jobs.start(
@@ -565,12 +569,14 @@ def api_run(slug: str, run_id: str):
     # Beside `run` and never in it: it is read from the raw scrape for display only,
     # and must not ride along in an edit.
     media = {}
+    short = set(extract.short_reviews(slug, run_id))
     for p in run["products"]:
         linked = results.media_for_reviews(directory / "raw", p["asin"], p.get("reviews") or [])
         found = {rid: m for rid, m in linked.items() if m["photos"]}
         if found:
             media[p["asin"]] = found
         p["scraped"] = extract.scraped(slug, run_id, p["asin"])
+        p["more_reviews"] = p["asin"] in short
 
     parses = storage.list_parses(slug, run_id)
 
@@ -583,6 +589,7 @@ def api_run(slug: str, run_id: str):
         "meta": storage.read_run_meta(slug, run_id),
         "parses": parses,
         "pending": _pending(directory, parses, live),
+        "review_cap": settings.resolve("reviews_per_asin"),
     })
 
 

@@ -822,11 +822,32 @@ was recorded as "fetched" with 0 reviews (Mother of Pearl Tray, 2026-12-15: 8 of
 untouched). It parses the new layout, strips the `arp-review-` id prefix, and raises
 `CookieError` on Amazon's "Verifying browser capabilities" / `/nojavascript` wall.
 
-- **One page per star rating.** The new layout has no next-page token, only a JavaScript "Load
-  more" button. The adapter does not run the script's headless-Edge paging (`scrape_filter`), so
-  each rating gives its first page of up to 10, and at most about 50 per listing. Measured on
-  Mother of Pearl: 86 reviews, every rating below 5★ complete, 5★ cut at 10 of 13–27.
-  Going deeper means porting that browser paging into `pipeline/amazon_reviews.py`.
+- **Paging past page 1 goes through a headless browser** (same day). The new layout has no
+  next-page token, only a JavaScript "Load more" button. Its request
+  (`/portal/customer-reviews/ajax/reviews/get/`) answers 403 to anything but a real browser.
+  Page 1 of each rating stays a plain request. A rating whose count is above what page 1 held is
+  then paged in a tab of one headless browser per job (`_Browser` in `pipeline/amazon_reviews.py`:
+  Edge, then Playwright's Chromium, started only when needed, a start failure noted once).
+  Each click adds about 10 reviews in ~2.5 s. A listing whose low ratings each have 10+ reviews
+  still reaches 50 with no browser at all (5 requests, ~7 s); Mother of Pearl's thin ratings
+  took 77 s for 6 listings. The script's own `scrape_filter` paging is not used.
+- **"Reviews per listing" is exact:** 20 or 50 (100 was removed). `fetch_reviews` counts a row
+  only if `to_review` keeps it and neither its id nor its text is taken, so the stored count is
+  `min(setting, what Amazon has)`. Verified live on amazon.ca: 50/50 on two big listings, 20/20,
+  and every review on the 8 Mother of Pearl listings (145, matching Amazon's own counts).
+  Merging into a run also stops at the setting (`fetch_missing_reviews`). The balance is
+  unchanged: ten at a time from 1★ up, so at 20 a big listing gets 1★ and 2★ only.
+- **Top-up for existing runs.** `extract.short_reviews` (scope `"short"`): listings below the
+  setting whose raw scrape says Amazon has more (`matching` > `fetched`). The run page offers
+  **Fetch more reviews** once there are no listings without reviews and none unscraped.
+- **Padded filters are dropped.** A rating with no reviews of its own says "No matching customer
+  reviews" (also read from the page's embedded `reviewCountText`) and shows other ratings'
+  reviews. Those rows, and any row whose rating isn't the filter's, are not kept.
+- **A restricted account stops the fetch** (`AccessLimited`, stop kind `"limited"`). After
+  "unusual activity" Amazon replaces the review list with `data-testid="arp-access-request"`
+  ("We limit review access…"), and every filter then shows the same 8 top reviews. The job
+  notes how to restore access and keeps nothing, so Fetch reviews can retry later. The
+  amazon.com account was in this state on 2026-12-28 before any testing that day.
 - **The verification wall shows the Sign in to Amazon bar** (`CookieError` → `SignInNeeded`, and
   the cookie isn't saved back), instead of counting as a per-listing failure.
 - **No more silent zeros.** Each star's page-1 count ("19 matching customer reviews",

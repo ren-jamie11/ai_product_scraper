@@ -20,7 +20,8 @@ from pipeline import amazon_reviews, compact, normalize, rainforest, settings, s
 # an earlier fetch that stopped, and what runs from before November 2026 said
 # about Rainforest's reviews.
 STALE_REVIEW_NOTES = (
-    "Amazon sign-in for", "Amazon asked for a robot check",
+    "Amazon sign-in for", "Amazon asked for a robot check", "Amazon has limited review access",
+    "Reviews stopped at the first page of each star rating",
     "Rainforest's reviews endpoint", "Rainforest left the reviews out",
     "Rainforest never returned reviews",
 )
@@ -71,6 +72,9 @@ def _walk_reviews(job, raw_dir, asins: list[str], domain: str, on_step) -> dict:
                               f"{_plural(len(asins), 'listing', 'listings')}. Wait a "
                               f"while, then press Fetch reviews for the rest.", i)
                 break
+            except amazon_reviews.AccessLimited as exc:
+                stop("limited", str(exc), i)
+                break
             except amazon_reviews.ReviewError as exc:
                 out["failed"] += 1
                 job.fail_item(asin, str(exc))
@@ -86,6 +90,11 @@ def _walk_reviews(job, raw_dir, asins: list[str], domain: str, on_step) -> dict:
             out["by_asin"][asin] = amazon_reviews.to_reviews(payload)
             out["fetched"] += 1
             on_step()
+
+        if session.browser.error:
+            out["browser_error"] = session.browser.error
+            job.note(f"Reviews stopped at the first page of each star rating (about 10 each), "
+                     f"because {session.browser.error}.")
     finally:
         if session:
             out["requests"] = session.requests
@@ -281,7 +290,31 @@ def unscraped(slug: str, run_id: str) -> list[str]:
             if p.get("fetch_ok") and not scraped(slug, run_id, p["asin"])]
 
 
-SCOPES = {"missing": missing_reviews, "unscraped": unscraped}
+def _amazon_has_more(payload: dict) -> bool:
+    """Whether a saved scrape left reviews on Amazon that it didn't read."""
+    for star in (payload or {}).get("stars") or []:
+        matching, fetched = star.get("matching"), star.get("fetched") or 0
+        if matching is not None:
+            if matching > fetched:
+                return True
+        elif not star.get("exhausted") and not star.get("error"):
+            return True
+    return False
+
+
+def short_reviews(slug: str, run_id: str) -> list[str]:
+    """The live, scraped listings holding fewer reviews than the Reviews per listing
+    setting while Amazon has more: runs read one page per rating after Amazon's
+    December 2026 change, or fetched when the setting was lower."""
+    cap = settings.resolve("reviews_per_asin")
+    raw = storage.run_dir(slug, run_id) / "raw"
+    run = storage.load_run(slug, run_id)
+    return [p["asin"] for p in run.get("products", [])
+            if p.get("fetch_ok") and (p.get("reviews") or []) and len(p["reviews"]) < cap
+            and _amazon_has_more(storage.read_json(raw / f"{p['asin']}.amazon_reviews.json", {}))]
+
+
+SCOPES = {"missing": missing_reviews, "unscraped": unscraped, "short": short_reviews}
 
 
 def fetch_missing_reviews(job, slug: str, run_id: str, scope: str = "missing") -> dict:
@@ -322,6 +355,7 @@ def fetch_missing_reviews(job, slug: str, run_id: str, scope: str = "missing") -
     edits = storage.read_json(directory / "edits.json", {}) or {}
     edits_changed = False
     added = matched = 0
+    cap = settings.resolve("reviews_per_asin")
     for product in extracted.get("products", []):
         fresh = walk["by_asin"].get(product.get("asin"))
         if not fresh:
@@ -337,6 +371,9 @@ def fetch_missing_reviews(job, slug: str, run_id: str, scope: str = "missing") -
                if r["id"] not in ids
                and not normalize.find_duplicate(normalize.body_key(r["body"]), bodies)[1]]
         matched += len(fresh) - len(new)
+        # Never past the setting, whatever the listing already held. `fresh` is in
+        # the fetch's balanced order, so the cut falls on the highest ratings.
+        new = new[:max(0, cap - len(target))]
         target.extend(new)
         added += len(new)
         edits_changed = edits_changed or (target is override.get("reviews") and bool(new))

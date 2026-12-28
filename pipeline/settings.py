@@ -40,7 +40,9 @@ SITES = ("amazon.ca", "amazon.com")
 SITE_NAMES = {"amazon.ca": "Canada (amazon.ca)", "amazon.com": "USA (amazon.com)"}
 
 # Reviews collected per listing. Every one is tagged, so this is a cost dial too.
-REVIEW_CAPS = (20, 50, 100)
+# 100 was dropped on 2026-12-28: 50 is enough, and past the first page of each
+# rating every ten reviews cost a "Load more" click in a headless browser.
+REVIEW_CAPS = (20, 50)
 
 # Each setting maps to the config attribute it overrides, and to the whitelist its
 # value must appear in. Adding a knob means adding a row here and nothing else.
