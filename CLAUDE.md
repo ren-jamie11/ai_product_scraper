@@ -810,3 +810,27 @@ box, cards and photos are byte-identical to the previous commit. Clipboard, zero
 and 600 px are clean. **UI test note:** stub customer photos with an image at least
 `PHOTO_MIN_PX` wide (a 400 px SVG works); a 1×1 stub is dropped as Amazon's placeholder and every
 photo row vanishes.
+
+---
+
+## Amazon's new review page (fixed 2026-12-28)
+
+In December 2026 Amazon moved its review page to a new layout (`article.arp-review`). The old
+`[data-hook="review"]` selector matched nothing, and since the page still loaded, every listing
+was recorded as "fetched" with 0 reviews (Mother of Pearl Tray, 2026-12-15: 8 of 8 fetched,
+0 reviews). A colleague's fix replaced `amazon_reviews_new.py` verbatim (still imported
+untouched). It parses the new layout, strips the `arp-review-` id prefix, and raises
+`CookieError` on Amazon's "Verifying browser capabilities" / `/nojavascript` wall.
+
+- **One page per star rating.** The new layout has no next-page token, only a JavaScript "Load
+  more" button. The adapter does not run the script's headless-Edge paging (`scrape_filter`), so
+  each rating gives its first page of up to 10, and at most about 50 per listing. Measured on
+  Mother of Pearl: 86 reviews, every rating below 5★ complete, 5★ cut at 10 of 13–27.
+  Going deeper means porting that browser paging into `pipeline/amazon_reviews.py`.
+- **The verification wall shows the Sign in to Amazon bar** (`CookieError` → `SignInNeeded`, and
+  the cookie isn't saved back), instead of counting as a per-listing failure.
+- **No more silent zeros.** Each star's page-1 count ("19 matching customer reviews",
+  `_matching_count`) is kept as `matching` in `raw/<ASIN>.amazon_reviews.json`. If Amazon lists
+  reviews but none parse, the listing fails with "the page layout may have changed".
+- **Still missing in the new layout:** helpful votes (always null). Photos, dates, ratings and
+  verified badges come through.
