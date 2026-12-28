@@ -9,7 +9,9 @@ adds the three things the app needs on top of it:
   * A sample balanced across star ratings. Low-star reviews are where the
     product's problems are, and a plain "top reviews" page is mostly five stars,
     so reviews are taken ten at a time from 1 star up to 5 stars, round and round,
-    until the cap is reached or every rating runs dry.
+    until the cap is reached or every rating runs dry. Amazon's review page since
+    December 2026 (`article.arp-review`) has no next-page token, only a JavaScript
+    "Load more" button, so there it is the first page of each rating: about 50.
   * No surprises. The script's own entry point opens a browser to sign in when
     the cookie has lapsed; here that is an exception the caller reports, and the
     sign-in window opens only when the user asks for it.
@@ -19,6 +21,7 @@ adds the three things the app needs on top of it:
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from pathlib import Path
@@ -94,6 +97,19 @@ class Session:
             self.client.persist_cookies()
 
 
+# The review page's own count for the current filter, e.g. "19 matching customer reviews".
+_ARP_COUNT = re.compile(r'class="arp-review-count"[^>]*>(?:\s*<[^>]+>)*\s*([0-9][0-9,.\s]*)')
+
+
+def _matching_count(html: str, summary: dict) -> int | None:
+    """How many written reviews the page says this filter has; None if it doesn't say."""
+    match = _ARP_COUNT.search(html or "")
+    if match:
+        digits = re.sub(r"\D", "", match.group(1))
+        return int(digits) if digits else None
+    return summary.get("public_review_count")   # the layout before December 2026
+
+
 class _StarCursor:
     """Pages through one star rating's reviews, ten at a time."""
 
@@ -106,6 +122,7 @@ class _StarCursor:
         self.done = False
         self.error = None
         self.summary = {}
+        self.matching = None   # how many reviews Amazon says this rating has, when it says
         self.first_url = (
             f"https://{self.host}/product-reviews/{asin}/?ie=UTF8&pageNumber=1"
             f"&filterByStar={star}&reviewerType=all_reviews&sortBy={sort}"
@@ -121,6 +138,11 @@ class _StarCursor:
     def _get(self, fn, *args, **kwargs) -> str:
         try:
             return fn(*args, **kwargs)
+        except scraper.CookieError:
+            # Amazon's "Verifying browser capabilities" wall, sometimes after a sign-in
+            # redirect. Signing in through the browser window is what clears it.
+            self.session.healthy = False
+            raise SignInNeeded(sign_in_message(self.session.domain))
         except RuntimeError as exc:
             text = str(exc)
             if "404" in text:
@@ -143,6 +165,7 @@ class _StarCursor:
                 raise ReviewError(f"Amazon's review page for {self.asin} wasn't recognisable.")
             rows = result["reviews"]
             self.summary = {k: v for k, v in (result.get("summary") or {}).items() if v}
+            self.matching = _matching_count(html, self.summary)
             self.csrf = result["csrf"]
             self.token = (result["next_state"] or {}).get("nextPageToken")
         else:
@@ -213,6 +236,12 @@ def fetch_reviews(session: Session, asin: str, cap: int, sort: str | None = None
                 seen.add(key)
                 rows.append(row)
 
+    # Amazon says there are reviews, yet none could be read: the page changed under the
+    # parser. Fail the listing loudly rather than record it as fetched with no reviews.
+    if not rows and any(c.matching for c in cursors):
+        raise ReviewError(f"Amazon's review page for {asin} lists reviews the app couldn't "
+                          f"read. The page layout may have changed.")
+
     return {
         "asin": asin,
         "domain": session.domain,
@@ -221,6 +250,7 @@ def fetch_reviews(session: Session, asin: str, cap: int, sort: str | None = None
         "scraped_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "requests": session.requests - before,
         "stars": [{"filter": c.star, "pages": c.page, "exhausted": c.done and not c.error,
+                   "matching": c.matching,
                    "fetched": sum(1 for r in rows if r.get("filter") == c.star),
                    "error": c.error} for c in cursors],
         **summary,

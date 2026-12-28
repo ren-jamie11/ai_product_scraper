@@ -684,3 +684,153 @@ This supersedes the separate "Parse" and "Group tags" steps described above.
 - **Buttons.** With any grouped parse the black Parse results is hidden and a white
   **Parse again** sits between Reload and View results (same full re-parse). View results
   opens the newest grouped parse.
+
+---
+
+## Listings from amazon.com, reviews from the chosen site (built 2026-11-16)
+
+This supersedes "the Amazon site decides where both the listing and its reviews are read".
+
+- **Rainforest always reads the listing from `config.LISTING_DOMAIN` (amazon.com)**: title,
+  bullets, price (USD), rating, images. The Settings dropdown, now labelled **Reviews from**
+  (`amazon_site`), decides only where reviews are scraped. A run's `amazon_domain` still means
+  the reviews' site, so Fetch reviews, Add listings and the sign-in bar are unchanged;
+  `run_log.json` gains `listing_domain` and `listing_fallbacks`.
+- **Not on amazon.com → the reviews' site.** `rainforest._fetch_one(item, domain, fallback)`
+  tries amazon.com twice (`ATTEMPTS_BEFORE_FALLBACK`), and only an empty answer or a not-found
+  sends it to the fallback site; a timeout or server problem is reported as itself. The card
+  gets an amber "Not listed on amazon.com — details and price are from amazon.ca" warning and
+  the run a note. A bad key or spent credits is never retried on another site.
+- **Carried listings keep their old details.** An ASIN the group already holds complete from
+  an amazon.ca fetch is carried across with its CAD price; tick refetch to replace it.
+- **Verified** with a stubbed Rainforest (seven cases) and one live call with the setting on
+  Canada: the request went to amazon.com and came back priced in USD. A real fallback (an
+  ASIN sold only on amazon.ca) and a full run through the UI have not been exercised live.
+
+---
+
+## Sharing with the team (built 2026-11-16)
+
+One PC hosts the app for the office; teammates open `Product Research.url` from the shared
+drive. `Start server.bat` sets `HOST=0.0.0.0` and the app serves through `waitress`
+(falls back to Flask's server if it isn't installed); `python app.py` alone is still private
+on 127.0.0.1. Amazon sign-in is refused from any address but the host's own, because the
+sign-in window opens on the host. Setup and troubleshooting are in `SHARING.md`. The project
+folder, with its keys and cookies, stays off the shared drive.
+
+**One extraction at a time.** `jobs.start(..., lane="extract")` puts a new run, Add listings
+and Fetch reviews in one first-come line (`app.EXTRACT_LANE`), because several at once on one
+Amazon login brings on the robot check. A waiting job stays `state: "running"` with the label
+"Waiting for another extraction to finish…" (and `waiting: true` in the snapshot), so the
+progress bars needed no change. Parsing, clustering and themes are not in a lane. The line
+lives in memory: restarting the server drops waiting jobs. Which listings to buy is still
+decided when the button is pressed, not when the job's turn comes.
+
+---
+
+## Language: English / 中文 interface (built 2026-11-16)
+
+Settings has a **Language · 语言** choice. It is per browser (`localStorage.lang`, never sent to
+the server), and saving a new one reloads the page on the same view. The whole feature lives
+in `static/index.html`; nothing in `app.py`, `pipeline/`, the prompts or `data/` changed.
+
+- **Only the page's own wording is translated.** Text the server or a model wrote stays as it
+  arrives: progress labels, error messages, listing warnings, run notes, tags, cluster and
+  theme titles, product titles, reviews. The PowerPoint export stays English.
+- **`L(text, vars)`: the English text is the key**, with `{name}` placeholders, looked up in
+  the `ZH` table at the top of the script. A string missing from `ZH` shows in English.
+  `plural(n, one, many)` reads `ZH_COUNT` by its plural noun. Never name a variable `L`.
+- **Static markup opts in** with `data-i18n` (text), `data-i18n="html"` and
+  `data-i18n-attr="title placeholder"`; `applyStatic()` translates it once at load, keyed by
+  the element's own English content.
+- **Sentences are whole templates, not joined fragments**, so the Chinese reads as a sentence.
+  New wording goes through `L()` with the full sentence and gets a `ZH` entry.
+- **Server-sent names are translated by value**: list titles (`grouping.TITLES`, the keyword
+  group titles in `results.py`), reasoning efforts and site names. Renaming one on the server
+  needs its `ZH` key renamed too.
+- **Glossary, one word per idea:** group 竞品组 · run 批次 · extract 抓取 · listing 商品页 ·
+  product 商品 · bullets 五点描述 · review 评论 · parse 分析 · tag 标签 · cluster 类别 ·
+  theme 主题 · mention 提及 · credit 点数.
+- **Chinese typography is CSS under `:lang(zh)`**: system Chinese fonts behind the Latin
+  stacks and no letter-spacing.
+- **Checking a change:** with the page in Chinese, `[...L.miss]` in the browser console lists
+  every string shown that had no Chinese. Verified 2026-11-16 in Chromium at 1280 px and
+  600 px over the groups, group, run and results views, the dialogs and Settings: nothing
+  missing, no page errors, and the English page's rendered output identical to before.
+
+---
+
+## Results filter narrows the run to products (built 2026-11-19)
+
+This supersedes what Phases 8 and 10 say about the sticky search matching theme, cluster and chip
+text.
+
+- **The box filters products, not tags.** Typing `resin` keeps the products whose title, bullets or
+  any review contain the word, and recomputes the page as if the run held only those: mentions,
+  distinct tags, listings and reviews counts, coverage dots (`3/11`), rank numbers, order, gap
+  badges, overview bars and theme membership. Chips keep only matched products' mentions, so a
+  hover or a click (panel and photo view) never reaches another product. Sentence highlighting is
+  unchanged; nothing is marked yellow, and filtering no longer opens themes.
+- **Matching is whole words, every word typed, anywhere in the product's text**, case-insensitive,
+  split on anything but a-z/0-9 (`poly-resin` gives `poly` + `resin`), with the trailing plural `s`
+  folded by `results._fold_plural` / its JS twin `foldWord`. Keep the two in step.
+- **`results.build` returns `product_index`**: one row per live product with its title and the word
+  set of every body in `tagged.json` (bodies of any status, skipped, failures) plus its **details**
+  (`_details_text`: specifications, material, colour, model number, brand — not the category path
+  or best-sellers rank, whose generic words would match everything). The bodies are the parse's own
+  snapshot, so text that produced no tag still matches. About 25 KB on a 17-product run. A page
+  served by an older server falls back to the bodies it has.
+- **The bar while filtering:** Features and Complaints counts, then `PRODUCTS 11 OF 17`, whose hover
+  lists the matched ASINs and titles. Care, Search terms and Usage links hide until the box is
+  cleared. **Keywords are never filtered** by it; their own column boxes work as before.
+- **Code:** `matchProducts`, `scopedCluster` (rebuilds tags, preview, counts and photo flags the way
+  `results.py` does) and `productsTotal` in `static/index.html`. With an empty box `scopedCluster`
+  returns the server's cluster unchanged.
+- **Verified 2026-11-19** on Bronze Bookends (tabletop-decor 2026-11-12_112325), Playwright on port
+  5055. With an empty box, the sections, overview, keywords and bar render identically to the
+  previous commit. With `resin` (11 of 17), on All, Listings and Reviews, every rendered chip ref
+  belongs to a matched product, each list's mentions equal its matched occurrences, ranks run 1..n,
+  and coverage reads `/11`. `environment` doesn't match `iron`, and `resins` = `resin`. The
+  zero-match empty state works. No missing Chinese strings and no horizontal scroll at 1280/600 px.
+
+**On the run page too (built 2026-11-19, same day).** A box above "Extracted listings" filters the
+listing cards and Customer photos by the same rules, over the run as it is now (edits and pasted
+reviews included; `runProductWords`, `detailParts`). Unmatched cards and photo rows hide, and See
+all and the photo view step only through matched products. A matched product keeps all its photos.
+Each card gets a "matched in the title · 2 bullets · details · 3 reviews" line, and the words are
+marked in the title, brand pill and the Bullets / Reviews / Details tabs (`markWords`, token-based,
+so a mark is always a reason it matched; editors read from data, so marks never reach an edit).
+Copy ASINs copies only the matched ones ("Copy 12 ASINs"). Export is always the whole run. The
+summary strip, removed strip and notes stay whole-run. **The query is shared per run** through
+`sessionStorage` (`filter:<slug>/<runId>`, `loadFilter` / `saveFilter`): typing on the run page
+opens its results already filtered, and clearing either clears both. It is per tab, so it never
+outlives the tab. Verified with Playwright on Bronze Bookends: "resin" now matches 12 of 17 (one
+product says resin only in its details). The run page and results agree on the set. With an empty
+box, cards and photos are byte-identical to the previous commit. Clipboard, zero-match state, zh
+and 600 px are clean. **UI test note:** stub customer photos with an image at least
+`PHOTO_MIN_PX` wide (a 400 px SVG works); a 1×1 stub is dropped as Amazon's placeholder and every
+photo row vanishes.
+
+---
+
+## Amazon's new review page (fixed 2026-12-28)
+
+In December 2026 Amazon moved its review page to a new layout (`article.arp-review`). The old
+`[data-hook="review"]` selector matched nothing, and since the page still loaded, every listing
+was recorded as "fetched" with 0 reviews (Mother of Pearl Tray, 2026-12-15: 8 of 8 fetched,
+0 reviews). A colleague's fix replaced `amazon_reviews_new.py` verbatim (still imported
+untouched). It parses the new layout, strips the `arp-review-` id prefix, and raises
+`CookieError` on Amazon's "Verifying browser capabilities" / `/nojavascript` wall.
+
+- **One page per star rating.** The new layout has no next-page token, only a JavaScript "Load
+  more" button. The adapter does not run the script's headless-Edge paging (`scrape_filter`), so
+  each rating gives its first page of up to 10, and at most about 50 per listing. Measured on
+  Mother of Pearl: 86 reviews, every rating below 5★ complete, 5★ cut at 10 of 13–27.
+  Going deeper means porting that browser paging into `pipeline/amazon_reviews.py`.
+- **The verification wall shows the Sign in to Amazon bar** (`CookieError` → `SignInNeeded`, and
+  the cookie isn't saved back), instead of counting as a per-listing failure.
+- **No more silent zeros.** Each star's page-1 count ("19 matching customer reviews",
+  `_matching_count`) is kept as `matching` in `raw/<ASIN>.amazon_reviews.json`. If Amazon lists
+  reviews but none parse, the listing fails with "the page layout may have changed".
+- **Still missing in the new layout:** helpful votes (always null). Photos, dates, ratings and
+  verified badges come through.

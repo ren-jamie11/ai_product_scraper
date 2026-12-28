@@ -421,7 +421,7 @@ def extract_review_media(node, domain: str) -> dict:
 
 def review_identity(rv: dict) -> str:
     """按 ID 去重；无 ID 时使用完整评论内容和元数据，避免短前缀误合并。"""
-    rid = re.sub(r"^customer_review[-_]", "", str(rv.get("review_id") or ""), flags=re.I).strip()
+    rid = re.sub(r"^(?:customer_review[-_]|arp-review-)", "", str(rv.get("review_id") or ""), flags=re.I).strip()
     if rid:
         return "id:" + rid
     parts = [
@@ -485,6 +485,14 @@ class DirectClient:
             self.requests_made += 1
 
             if resp.status_code == 200 and resp.text:
+                if "/product-reviews/" in url and (
+                    urlparse(resp.url).path.rstrip("/") == "/nojavascript"
+                    or "Verifying browser capabilities" in resp.text[:50000]
+                ):
+                    login = any(urlparse(h.url).path.startswith("/ap/signin")
+                                for h in resp.history)
+                    reason = "先要求登录，再要求浏览器验证" if login else "要求浏览器验证"
+                    raise CookieError(f"amazon.{self.tld} {reason}，请在浏览器中完成验证和登录。")
                 return resp.text
             if resp.status_code in (429, 500, 502, 503):
                 last_err = f"HTTP {resp.status_code}"
@@ -646,7 +654,7 @@ def detect_status(html: str) -> str:
 
 def build_review_row(node, domain: str) -> dict:
     rid = (node.get("id") or "").strip()
-    rid = re.sub(r"^customer_review[-_]", "", rid, flags=re.I)
+    rid = re.sub(r"^(?:customer_review[-_]|arp-review-)", "", rid, flags=re.I)
     stars = parse_stars(one_text(node, [
         '[data-hook="review-star-rating"] .a-icon-alt',
         '[data-hook="cmps-review-star-rating"] .a-icon-alt',
@@ -654,6 +662,12 @@ def build_review_row(node, domain: str) -> dict:
         '[data-hook="cmps-review-star-rating"]',
         'i[data-hook*="star-rating"]',
     ]))
+    if stars is None:
+        sprite = node.select_one(".arp-stars-sprite")
+        if sprite:
+            match = re.search(r"a-star-small-([1-5])\b", " ".join(sprite.get("class", [])))
+            if match:
+                stars = int(match.group(1))
     link = node.select_one('a[data-hook="review-title"][href]')
     href = (link.get("href") or "").strip() if link else ""
     if href.startswith("/"):
@@ -676,11 +690,11 @@ def build_review_row(node, domain: str) -> dict:
     return {
         "review_id": rid,
         "stars": stars,
-        "date": one_text(node, ['[data-hook="review-date"]']),
+        "date": one_text(node, ['[data-hook="review-date"], .arp-review-date']),
         "username": one_text(node, [".a-profile-name"]),
-        "title": clean_title(one_text(node, ['[data-hook="review-title"]'])),
-        "review": clean_body(one_text(node, ['[data-hook="review-body"]'])),
-        "verified_purchase": node.select_one('[data-hook="avp-badge"]') is not None,
+        "title": clean_title(one_text(node, ['[data-hook="review-title"], .arp-review-title-content'])),
+        "review": clean_body(one_text(node, ['[data-hook="review-body"], .arp-review-body'])),
+        "verified_purchase": node.select_one('[data-hook="avp-badge"], .arp-verified') is not None,
         "helpful_votes": helpful,
         "review_url": href or (f"https://{domain}/gp/customer-reviews/{rid}" if rid else ""),
         **media,
@@ -761,7 +775,7 @@ def parse_reviews_page(html: str, domain: str) -> dict:
 
     soup = BeautifulSoup(html, "lxml")
     rows = []
-    for node in soup.select('[data-hook="review"]'):
+    for node in soup.select('[data-hook="review"], article.arp-review'):
         row = build_review_row(node, domain)
         if row["review"] or row["title"]:
             rows.append(row)
@@ -931,6 +945,69 @@ def scrape_filter(client, asin: str, tld: str, star_filter: str, args, log,
     token = result["next_state"]["nextPageToken"] if result["next_state"] else None
     csrf = result["csrf"]
     stagnant = 0
+    if not token and "arp-review" in html:
+        soup = BeautifulSoup(html, "lxml")
+        count = re.search(r"[0-9][0-9,]*", one_text(soup, [".arp-review-count"]))
+        total = int(count[0].replace(",", "")) if count else None
+        result["summary"]["public_review_count"] = total
+        selector = '[data-testid="arp-load-more-reviews"]'
+        if total == len(rows) and not soup.select_one(selector):
+            coverage.update(complete=True, stop_reason="no_next_page")
+        elif client.is_api or not soup.select_one(selector):
+            coverage["stop_reason"] = "arp_pagination_unverified"
+        elif args.max_pages == 1 or (max_reviews and len(rows) >= max_reviews):
+            coverage["stop_reason"] = "max_reviews" if max_reviews and len(rows) >= max_reviews else "max_pages"
+        else:
+            try:
+                from playwright.sync_api import sync_playwright, TimeoutError as BrowserTimeout
+                with sync_playwright() as pw:
+                    browser = pw.chromium.launch(channel="msedge", headless=True)
+                    ctx = browser.new_context()
+                    ctx.add_cookies([dict(name=k, value=v, url=f"https://{domain}/")
+                                     for k,v in client.session.cookies.get_dict().items()])
+                    page = ctx.new_page()
+                    page.goto(page1_url, wait_until="domcontentloaded")
+                    articles = page.locator("article.arp-review")
+                    articles.first.wait_for(timeout=10000)
+                    button = page.locator(selector)
+                    coverage["stop_reason"] = "max_pages"
+                    while page_no < args.max_pages:
+                        before = articles.count()
+                        if not button.count():
+                            coverage["stop_reason"] = "no_more_button"
+                            break
+                        for attempt in range(2):
+                            page.wait_for_timeout(int(1000 * max(client.delay, 1)))
+                            if articles.count() > before:
+                                break
+                            button.click(timeout=6000)
+                            try:
+                                articles.nth(before).wait_for(state="attached", timeout=10000)
+                                break
+                            except BrowserTimeout:
+                                if attempt:
+                                    raise
+                        fragment = articles.evaluate_all("(els, n) => els.slice(n).map(e=>e.outerHTML).join('')", before)
+                        page_no += 1
+                        coverage["pages_fetched"] = page_no
+                        added = add(parse_reviews_page(fragment, domain)["reviews"])
+                        log(f"  [{star_filter}] 第 {page_no} 页新增 {added} 条，累计 {len(rows)} / {total}")
+                        if total == len(rows):
+                            coverage.update(complete=True, stop_reason="count_matched")
+                            break
+                        if max_reviews and len(rows) >= max_reviews:
+                            coverage["stop_reason"] = "max_reviews"
+                            break
+                        if not added:
+                            coverage["stop_reason"] = "no_new_reviews"
+                            break
+                    browser.close()
+            except Exception as exc:
+                coverage.update(stop_reason="browser_error", error=type(exc).__name__)
+                log(f"Edge 翻页失败，已保留已抓取评论。请检查登录状态和 Playwright。{type(exc).__name__}")
+        if not coverage["complete"]:
+            log(f"新版页面未抓全，停止原因 {coverage['stop_reason']}")
+        return rows, result, coverage
     if not token:
         coverage.update({"complete": True, "stop_reason": "no_next_page"})
         return rows, result, coverage
@@ -1037,7 +1114,7 @@ def run_scrape(asin: str, args, client, tld: str, log) -> dict:
             break
         try:
             rows, page1, coverage = scrape_filter(
-                client, asin, tld, star_filter, args, log, max_reviews=remaining
+                client, asin, tld, star_filter, args, log, max_reviews=args.max_reviews
             )
         except CookieError:
             raise
@@ -1061,14 +1138,20 @@ def run_scrape(asin: str, args, client, tld: str, log) -> dict:
             if key not in all_rows:
                 all_rows[key] = rv
                 added += 1
+                if args.max_reviews is not None and len(all_rows) >= args.max_reviews:
+                    break
+            elif not all_rows[key].get("review") and rv.get("review"):
+                all_rows[key] = rv
+        duplicates = sum(review_identity(rv) in all_rows for rv in rows) - added
         filter_stats.append({
             "filter": star_filter,
             "fetched": len(rows),
             "new": added,
+            "duplicates": duplicates,
             **coverage,
         })
-        log(f"  -> 新增 {added} 条, 去重后累计 {len(all_rows)} 条 "
-            f"(已用 {client.requests_made} 次请求)")
+        log(f"  [{star_filter}] 抓取 {len(rows)} 条，重复 {duplicates} 条，"
+            f"新增 {added} 条，去重后累计 {len(all_rows)} 条")
         if args.max_reviews is not None and len(all_rows) >= args.max_reviews:
             not_attempted_filters = filters[index + 1:]
             break
@@ -1128,6 +1211,8 @@ def scrape_all(asin: str, args, log) -> dict:
 
     while True:
         cookies_path, tld = choose_cookies_path(args.cookies_file, args)
+        if not args.tld and args.site in (None, "auto"):
+            log(f"自动模式选择 amazon.{tld}（{cookies_path.name}），不会根据 ASIN 切换站点。")
         cookies = "" if args.anonymous else read_cookie_line(cookies_path)
 
         if not args.anonymous and ("=" not in cookies):
@@ -1543,6 +1628,9 @@ def run_collection(asin: str, args, log):
         interactive_login(tld, cookies_path, log, wait_seconds=args.login_wait)
 
     result = scrape_all(asin, args, log)
+    if not result["reviews"] and not result["collection_complete"]:
+        reason = next((s.get("error") for s in result["filters"] if s.get("error")), "未能确认评论数量")
+        raise RuntimeError(f"未取得评论，未写入结果文件。{reason}")
     outdir = Path(args.outdir) / asin
     outdir.mkdir(parents=True, exist_ok=True)
     csv_path = outdir / f"{asin}_reviews.csv"
@@ -1691,6 +1779,9 @@ def launch_gui(initial_args):
         frame, textvariable=site_var, values=marketplace_labels, state="readonly", width=32
     )
     site_combo.grid(row=1, column=1, sticky="w", pady=7)
+    deep_var = tk.BooleanVar(value=initial_args.deep or initial_args.via == "direct")
+    deep_check = ttk.Checkbutton(frame, text="分星级抓取并去重", variable=deep_var)
+    deep_check.grid(row=1, column=2, sticky="w", padx=(8, 0))
 
     ttk.Label(frame, text="输出根目录（按 ASIN 分文件夹）").grid(
         row=2, column=0, sticky="w", padx=(0, 12), pady=7
@@ -1739,6 +1830,7 @@ def launch_gui(initial_args):
     def make_job_args():
         args = argparse.Namespace(**vars(initial_args))
         args.gui = False
+        args.deep = deep_var.get()
         args.asin = asin_input.get("1.0", "end-1c").strip()
         args.site = selected_site()
         args.tld = None
@@ -1753,6 +1845,7 @@ def launch_gui(initial_args):
         login_button.configure(state="disabled" if value else "normal")
         asin_input.configure(state="disabled" if value else "normal")
         site_combo.configure(state="disabled" if value else "readonly")
+        deep_check.configure(state="disabled" if value or initial_args.filters else "normal")
         outdir_entry.configure(state="disabled" if value else "normal")
         browse_button.configure(state="disabled" if value else "normal")
 
